@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check all Python scripts
+        run: python -m py_compile scripts/*.py
+
+      - name: Verify imports and CLI help (no circular dependencies)
+        env:
+          PYTHONPATH: scripts
+        run: |
+          python -c "import arbitrage_core, station_analysis, battery_arbitrage; print('Imports OK')"
+          python scripts/station_analysis.py --help
+          python scripts/battery_arbitrage.py --help
+
+      - name: Run smoke backtest on sample_prices.xlsx
+        run: |
+          python scripts/station_analysis.py --xlsx data/sample_prices.xlsx --out_dir /tmp/ci_out_station
+          python scripts/battery_arbitrage.py --xlsx data/sample_prices.xlsx --out /tmp/ci_out_arb/result.csv
+          python scripts/battery_arbitrage.py --out /tmp/ci_out_demo/result.csv --chart /tmp/ci_out_demo/chart.png
+          test -f /tmp/ci_out_station/station_200mw800mwh_daily.csv
+          test -f /tmp/ci_out_arb/result_daily_summary.csv
+          test -f /tmp/ci_out_demo/result.csv
+
+      - name: Verify root Streamlit config exists
+        run: test -f .streamlit/config.toml && test ! -f scripts/.streamlit/config.toml

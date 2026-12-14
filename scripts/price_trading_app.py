@@ -2,8 +2,8 @@
 """
 电力交易节点电价分析 & 储能充放电策略收益测算 (交互式) - 科技感 UI 升级版
 ========================================================
-运行方式:  streamlit run price_trading_app.py
-依赖:      pip install streamlit plotly pandas pulp openpyxl matplotlib
+运行方式:  streamlit run scripts/price_trading_app.py
+依赖:      pip install -r requirements.txt
 
 功能:
   1. 上传节点电价Excel(宽表, 96时点/15分钟颗粒度, 支持日前/实时价格共存)
@@ -13,9 +13,10 @@
   5. 按策略(每启用日严格Nh充+Nh放, 4h价差门槛+盈利门槛, SOC跨天连续)测算收益
 """
 from __future__ import annotations
+import datetime
+import io
 import pandas as pd
 import streamlit as st
-import io
 
 try:
     import plotly.graph_objects as go
@@ -291,9 +292,8 @@ tab1, tab2, tab3 = st.tabs(["单日分析", "环比/同比", "充放电策略·�
 # ---------------------------------------------------------------- tab 1
 with tab1:
     st.subheader("单日分析: 选择日期, 查看当日96时点电价与策略充放电时段")
-    import datetime as _dt
-    _dmin = _dt.date.fromisoformat(dates_sorted[0])
-    _dmax = _dt.date.fromisoformat(dates_sorted[-1])
+    _dmin = datetime.date.fromisoformat(dates_sorted[0])
+    _dmax = datetime.date.fromisoformat(dates_sorted[-1])
     cal_col, chart_col = st.columns([1, 3])
     with cal_col:
         picked = st.date_input("日历选择", value=_dmax, min_value=_dmin, max_value=_dmax)
@@ -434,9 +434,8 @@ with tab1:
 # ---------------------------------------------------------------- tab 2
 with tab2:
     st.subheader("单日对比: 当日96时点曲线 vs 环比日/同比日")
-    import datetime as _dt2
-    _dmin2 = _dt2.date.fromisoformat(dates_sorted[0])
-    _dmax2 = _dt2.date.fromisoformat(dates_sorted[-1])
+    _dmin2 = datetime.date.fromisoformat(dates_sorted[0])
+    _dmax2 = datetime.date.fromisoformat(dates_sorted[-1])
     cal2, chart2 = st.columns([1, 3])
     with cal2:
         picked2 = st.date_input("日历选择", value=_dmax2, min_value=_dmin2, max_value=_dmax2, key="cmp_cal")

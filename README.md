@@ -42,9 +42,11 @@
 
 | 路径 | 说明 |
 | --- | --- |
+| `.streamlit/config.toml` | Streamlit 主题与浏览器配置（根目录生效） |
 | `scripts/` | 程序脚本 |
-| `scripts/battery_arbitrage.py` | 命令行入口 / 工具函数（电池参数、数据加载、单日演示；求解走 `station_analysis.py` 严格引擎） |
-| `scripts/station_analysis.py` | 严格 MILP 引擎 + 命令行回测（结果自动存到 `output/`） |
+| `scripts/arbitrage_core.py` | 公共核心模块（电池/风控配置、数据加载、严格 MILP 求解器、统一 CLI 参数定义） |
+| `scripts/station_analysis.py` | 峰谷分析 + 命令行批量回测（支持完整 CLI 参数，结果自动存到 `output/`） |
+| `scripts/battery_arbitrage.py` | 单日演示 / 多日宽表回测命令行入口（与 `station_analysis.py` 参数一致） |
 | `scripts/price_trading_app.py` | 交互式网页版（推荐） |
 | `scripts/generate_sample_data.py` | 生成示例电价 Excel（写到 `data/sample_prices.xlsx`） |
 | `data/` | 电价 Excel 数据（已含示例 `sample_prices.xlsx`） |
@@ -73,9 +75,10 @@
 
 ```bash
 pip install -r requirements.txt
-python scripts/generate_sample_data.py   # 可选：重新生成示例电价数据
-streamlit run scripts/price_trading_app.py   # 网页版
-python scripts/station_analysis.py           # 命令行批量回测
+python scripts/generate_sample_data.py        # 可选：重新生成示例电价数据
+streamlit run scripts/price_trading_app.py    # 网页版（自动读取根目录 .streamlit/config.toml）
+python scripts/station_analysis.py            # 命令行批量回测（--help 查看全部参数）
+python scripts/battery_arbitrage.py --help    # 单日演示 / 多日回测入口
 ```
 
 ### 离线安装（无网络环境）

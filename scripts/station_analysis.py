@@ -1,93 +1,97 @@
 # -*- coding: utf-8 -*-
 """
-200MW/800MWh 储能电站: 峰谷分析 + MILP最优充放策略 + 逐日收益测算
+200MW/800MWh 储能电站：峰谷分析 + MILP 最优充放策略 + 逐日收益测算
 ====================================================================
-流程:
-  1. 峰谷分析层: 用分位数法识别每天的"峰段"/"谷段", 输出峰谷价格、
-     价差、持续时长 (不是简单取全天最高/最低点, 因为节点价格常有毛刺尖峰,
-     用价格高于85分位/低于15分位的时间段作为"峰段/谷段"更贴近实际调度窗口)
-  2. 优化层: 复用 battery_arbitrage.py 的 MILP 引擎, 按电站真实参数
-     (200MW/800MWh, 4小时时长) 逐日求解最优充放计划
-  3. 年度330次循环约束: 换算为 330/365 ≈ 0.904 次/日的近似日循环上限
-     (注: 这是年度预算的日均近似, 严格实现需要跨日联合优化, 见文末说明)
-  4. 输出: 逐日峰谷特征 + 逐日收益 + 按月汇总
+流程：
+  1. 峰谷分析层：用分位数法识别每天的“峰段”/“谷段”，输出峰谷价格、
+     价差与持续时长（采用高于 85 分位 / 低于 15 分位时段，避免节点电价毛刺干扰）。
+  2. 优化层：复用 arbitrage_core.py 的严格 MILP 引擎，按电站参数逐日求解最优充放计划。
+  3. 启用门槛与循环约束：同时检查最优时长窗口价差与完整充放净收益，可选开启年度循环硬上限。
+  4. 输出：逐日峰谷特征、逐日收益、按月汇总、交互式标签页 HTML 与分析图表。
+
+用法：
+  python scripts/station_analysis.py
+  python scripts/station_analysis.py --xlsx data/sample_prices.xlsx --capacity 800 --power 200 \
+      --degradation_cost 60 --round_trip_eff 0.87 --cycle_cap 330
 """
 
 from __future__ import annotations
-import os as _os
-import pandas as pd
-import pulp
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
+
+import argparse
+import json
+import os
 from dataclasses import replace as dc_replace
 
-from battery_arbitrage import (
-    BatteryConfig, RiskConfig, load_price_data_xlsx_wide,
-    run_risk_checks, _CJK_PROP
+import matplotlib
+matplotlib.use("Agg")
+from matplotlib.colors import ListedColormap
+from matplotlib.patches import Patch
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from arbitrage_core import (
+    BatteryConfig,
+    DEFAULT_DEGRADATION_COST_PER_MWH,
+    DEFAULT_MIN_SPREAD_4H,
+    DEFAULT_ROUND_TRIP_EFF,
+    DEFAULT_SECOND_CYCLE_FALLBACK,
+    DEFAULT_SECOND_CYCLE_MIN_SPREAD,
+    RiskConfig,
+    _CJK_PROP,
+    add_common_cli_args,
+    load_price_data_xlsx_wide,
+    parse_sheet_arg,
+    run_risk_checks,
+    solve_schedule_fixed_duration,
 )
 
-# 改成你本地Excel文件的实际路径, 例如: "C:/Users/你的用户名/Desktop/全省平均节点电价.xlsx"
-# 默认指向 本脚本所在目录/../data/sample_prices.xlsx (已随包提供示例, 双击 4-Run-Backtest.bat 即可跑通)
-# 路径按脚本位置解析, 不依赖命令行当前目录, 从任意位置运行都能找到
-# 如需重新生成/自定义示例, 运行: python scripts/generate_sample_data.py
-XLSX_PATH = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "data", "sample_prices.xlsx")
-# 如果价格数据不在第一个sheet (比如前面还有一页汇总), 改成对应的sheet名称; 否则留 0
-SHEET_NAME = 0
-# 如果同一张表里混有"日前价格"/"实时价格"等多种类型, 指定要用哪种; 只有一种类型则留 None
-PRICE_TYPE = None
+# 默认电价 Excel 路径（按脚本位置解析，不依赖命令行当前目录；可通过 --xlsx 覆盖）
+# 如需重新生成示例数据，请运行：python scripts/generate_sample_data.py
+XLSX_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "sample_prices.xlsx")
+SHEET_NAME = 0        # 工作表名称或索引（0 表示默认首个含时间列的表；可通过 --sheet 覆盖）
+PRICE_TYPE = None     # 多价格类型共存时指定筛选关键字（如 "日前价格"），None 默认取首类
 
-# ------------------------- 电站真实参数 -------------------------
+# ------------------------- 电站默认参数 -------------------------
 CAPACITY_MWH = 800.0
-POWER_MW = 200.0          # 4小时时长电站 (充/放电时长 = 容量/功率, 自动算)
-ANNUAL_CYCLES = 330       # 全年最多启用完整充放的天数预算 (按数据实际跨度自动折算)
+POWER_MW = 200.0          # 额定功率（充/放电时长 = 容量 / 功率）
+ANNUAL_CYCLES = 330       # 年度最低利用率目标（次/年，按数据实际跨度折算）
 
-PEAK_PCTL = 0.85   # 高于85分位视为"峰段"
-VALLEY_PCTL = 0.15  # 低于15分位视为"谷段"
-MIN_BLOCK_HOURS = 1.0  # 充放电最短持续时长(小时), 会按数据颗粒度自动换算成对应的时段数
+PEAK_PCTL = 0.85          # 高于 85 分位视为“峰段”
+VALLEY_PCTL = 0.15        # 低于 15 分位视为“谷段”
+MIN_BLOCK_HOURS = 1.0     # 充放电最短持续时长（小时），按数据颗粒度自动换算成时段数
 
-# 单日96时点价格曲线图要看哪一天: 填 "2026-04-02" 这种日期字符串指定;
-# 留 None 则自动选全期价差最大的一天
+# 单日 96 时点图的目标日期（如 "2026-05-01"）；None 则自动选全期价差最大的一天
 TARGET_DATE = None
 
+# 单日启用门槛：最优 N 小时峰值窗口均价 - 最优 N 小时谷值窗口均价 < 此值（元/MWh）时，
+# 当日不参与充放电（可通过 --min_spread 覆盖）
+MIN_SPREAD_4H = DEFAULT_MIN_SPREAD_4H
 
-# 单日启用门槛: 最优4小时峰值窗口均价 - 最优4小时谷值窗口均价 < 此值(元/MWh)时,
-# 当天不参与充放电 (你口头说的"1.5元"按150元/MWh理解, 疑似漏了个0——
-# 1.5元/MWh连效率损耗都盖不住, 等于没有门槛; 要改直接改这个常量)
-MIN_SPREAD_4H = 150.0
+# 第二循环规则（仅每日 2 次循环的系统生效）：第二个循环价差低于此值时放弃第二循环
+SECOND_CYCLE_MIN_SPREAD = DEFAULT_SECOND_CYCLE_MIN_SPREAD
+# 放弃第二循环后的处理："skip"=当日仅一充一放；"charge_only"=第二循环仅低价充电留至次日
+SECOND_CYCLE_FALLBACK = DEFAULT_SECOND_CYCLE_FALLBACK
 
-# 第二循环规则(仅每日2次循环的系统生效): 第二个循环的价差(放电均价-充电均价)
-# 低于此值时, 当日放弃第二循环
-SECOND_CYCLE_MIN_SPREAD = 200.0
-# 放弃第二循环后的处理: "skip"=当日只做一充一放; "charge_only"=第二循环只做低价充电
-# (把便宜电留到次日, 成本记当日、收益随SOC跨天传递在次日体现)
-SECOND_CYCLE_FALLBACK = "skip"
+# 电池损耗成本（元/MWh 放电）与往返效率（0~1），直接影响当日净收益是否 > 0 的启用判断。
+# 60 元/MWh 为经验默认值，实际项目建议按 电池 Capex / (循环寿命 × 放电深度) 重新核算，
+# 可通过网页版侧边栏或命令行 --degradation_cost、--round_trip_eff 覆盖。
+DEGRADATION_COST_PER_MWH = DEFAULT_DEGRADATION_COST_PER_MWH
+ROUND_TRIP_EFF = DEFAULT_ROUND_TRIP_EFF  # 往返效率；单向效率 = sqrt(往返效率)
 
-# 电池损耗成本(元/MWh放电) 与 往返效率(0~1): 直接决定"当日净收益是否>0"这个启用/待机判断,
-# 换电芯/换供应商报价、或者拿去测算别的项目时都应该重新核实, 不要长期沿用下面这组默认值。
-# 60元/MWh 是经验值, 没有配套公式反推; 更严谨的估算方式是按LCOS口径:
-#   损耗成本 ≈ 电池Capex(元/MWh产能) / (循环寿命(次) × 单次放电深度)
-# 网页版侧边栏 / 命令行 --degradation_cost、--round_trip_eff 均可覆盖这两个默认值。
-DEGRADATION_COST_PER_MWH = 60.0
-ROUND_TRIP_EFF = 0.87   # 往返效率; 单向效率 = sqrt(往返效率), 充放各拆一半
-
-# 年度循环次数硬上限(可选, 次/年): 默认 None = 不设上限(现状行为不变, 只要过门槛
-# +当日盈利就启用, 不做跨天比较)。如果电池质保或年度预算要求"全年最多N次完整循环",
-# 填一个数字开启硬约束: 会把所有过门槛的候选日按"假设启用"的估算净收益从高到低排序,
-# 只保留收益最高的N天真正启用, 其余即使自己盈利也会被让位为待机
-# (daily表的idle_reason会标注"超出年度循环预算上限")。
+# 年度循环次数硬上限（次/年）：None 表示不设上限（过门槛且盈利即启用）；
+# 填入数值后将按候选日估算净收益排序，仅保留收益最高的 N 天启用（可通过 --cycle_cap 覆盖）。
 ANNUAL_CYCLE_CAP = None
 
-
-import os as _os
-_OUT_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "output")
-if not _os.path.isdir(_OUT_DIR):
+_OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "output")
+if not os.path.isdir(_OUT_DIR):
     _OUT_DIR = "."
 
-def _out(name):
-    """结果文件统一输出目录: 若存在 ../output 文件夹则归档到那里, 否则当前目录"""
-    return _os.path.join(_OUT_DIR, name)
+
+def _out(name: str, out_dir: str | None = None) -> str:
+    """结果文件统一输出路径：优先写入指定目录或 ../output，否则回退当前目录。"""
+    target_dir = out_dir if out_dir is not None else _OUT_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    return os.path.join(target_dir, name)
 
 
 # ------------------------- 1. 峰谷分析层 -------------------------
@@ -262,7 +266,6 @@ def fig_schedule_heatmap(all_schedule_df: pd.DataFrame, dates: list[str], time_c
     )
     grid_num = grid.replace(action_code).astype(float).values
 
-    from matplotlib.colors import ListedColormap
     cmap = ListedColormap(["#e8e8e8", "#2ca02c", "#d62728"])  # 待机灰 / 充电绿 / 放电红
 
     fig_h = min(24, max(6, len(dates) * 0.18))  # 封顶24英寸, 避免天数太多时图片过高渲染失败
@@ -287,151 +290,6 @@ def fig_schedule_heatmap(all_schedule_df: pd.DataFrame, dates: list[str], time_c
                bbox_to_anchor=(0.5, 0.97), ncol=3, frameon=False)
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     return fig
-
-
-def solve_schedule_fixed_duration(df: pd.DataFrame, bat: BatteryConfig, risk: RiskConfig,
-                                   dt_hours: float, duration_h: float | None = None,
-                                   min_block_slots: int = 4,
-                                   cycles_per_day: int = 1,
-                                   n_charge_blocks: int | None = None,
-                                   n_discharge_blocks: int | None = None) -> tuple[pd.DataFrame, dict]:
-    """
-    严格版调度: 当天充电总时长和放电总时长都必须**精确等于**要求值。
-
-    每日1次循环(4h系统): 充/放电各允许拆成多段(每段至少min_block_slots),
-    MILP在硬约束下搜索收益最优组合。
-
-    每日多次循环(2h系统, cycles_per_day>=2): 自动启用**严格交替结构约束**——
-    充电/放电各恰好 cycles_per_day 个连续块, 每块恰好 duration_h 小时,
-    且顺序必须为 充1->放1->充2->放2 (不允许连续两个充电块)。
-    n_charge_blocks/n_discharge_blocks 可单独指定块数(用于"第二循环只做低价充电"
-    这类非对称结构: 充2块+放1块)。
-    """
-    n = len(df)
-    cap = bat.capacity_mwh
-    if duration_h is None:
-        duration_h = cap / bat.max_power_mw
-    w = round(duration_h / dt_hours)          # 单个循环内单相(充或放)的时段数
-    if n_charge_blocks is None:
-        n_charge_blocks = cycles_per_day
-    if n_discharge_blocks is None:
-        n_discharge_blocks = cycles_per_day
-    # 始终启用严格交替结构约束: 既保证"每日2次循环"的 充1->放1->充2->放2,
-    # 也保证"每日1次循环(4h系统)"必然是 充1->放1(先充后放, 不会"先放后充"
-    # 去蹭前日残电)。每块恰好 duration_h 小时连续。
-    strict_alternation = True
-
-    req_c_slots = n_charge_blocks * w
-    req_d_slots = n_discharge_blocks * w
-    if req_c_slots < 1 or req_c_slots + req_d_slots > n:
-        raise ValueError(f"充放电总时段数({req_c_slots}+{req_d_slots})超出当天可用时段数({n})")
-
-    prob = pulp.LpProblem("battery_arbitrage_fixed", pulp.LpMaximize)
-
-    charge = pulp.LpVariable.dicts("charge", range(n), lowBound=0)
-    discharge = pulp.LpVariable.dicts("discharge", range(n), lowBound=0)
-    is_c = pulp.LpVariable.dicts("is_c", range(n), cat="Binary")
-    is_d = pulp.LpVariable.dicts("is_d", range(n), cat="Binary")
-    soc = pulp.LpVariable.dicts("soc", range(n), lowBound=0)
-
-    max_e = bat.max_power_mw * dt_hours
-
-    revenue = pulp.lpSum(discharge[t] * bat.discharge_eff * df.loc[t, "sell_price"] for t in range(n))
-    cost = pulp.lpSum(charge[t] * df.loc[t, "buy_price"] for t in range(n))
-    degradation = pulp.lpSum(discharge[t] * bat.degradation_cost_per_mwh for t in range(n))
-    prob += revenue - cost - degradation
-
-    for t in range(n):
-        prob += is_c[t] + is_d[t] <= 1
-        prob += charge[t] <= max_e * is_c[t]
-        prob += discharge[t] <= max_e * is_d[t]
-        prob += charge[t] >= 0.3 * max_e * is_c[t]
-        prob += discharge[t] >= 0.3 * max_e * is_d[t]
-
-        prev_soc = bat.soc_init * cap if t == 0 else soc[t - 1]
-        prob += soc[t] == prev_soc + charge[t] * bat.charge_eff - discharge[t]
-        prob += soc[t] >= max(bat.soc_min, risk.hard_soc_min) * cap
-        prob += soc[t] <= min(bat.soc_max, risk.hard_soc_max) * cap
-
-    # 硬约束: 充电/放电总时长恰好等于要求值
-    prob += pulp.lpSum(is_c[t] for t in range(n)) == req_c_slots
-    prob += pulp.lpSum(is_d[t] for t in range(n)) == req_d_slots
-
-    if strict_alternation:
-        # ---- 严格交替结构: 块起点计数 + 充放交替顺序 ----
-        sc = pulp.LpVariable.dicts("sc", range(n), cat="Binary")   # 充电块起点
-        sd = pulp.LpVariable.dicts("sd", range(n), cat="Binary")   # 放电块起点
-        prob += sc[0] == is_c[0]
-        prob += sd[0] == is_d[0]
-        for t in range(1, n):
-            prob += sc[t] >= is_c[t] - is_c[t - 1]
-            prob += sc[t] <= is_c[t]
-            prob += sc[t] <= 1 - is_c[t - 1]
-            prob += sd[t] >= is_d[t] - is_d[t - 1]
-            prob += sd[t] <= is_d[t]
-            prob += sd[t] <= 1 - is_d[t - 1]
-        # 块数恰好等于要求 (配合总时段数=块数×w, 逼出"每块恰好w个时段")
-        prob += pulp.lpSum(sc[t] for t in range(n)) == n_charge_blocks
-        prob += pulp.lpSum(sd[t] for t in range(n)) == n_discharge_blocks
-        # 交替顺序: 任意时刻 已开始的放电块数 <= 已开始的充电块数 <= 放电块数+1
-        # => 必须先充后放, 且放完一次才能开始下一次充电 (充1->放1->充2->放2)
-        # 用增量累计变量实现(O(n)约束, 避免O(n^2)展开拖慢建模与求解)
-        cum_c = pulp.LpVariable.dicts("cum_c", range(n), lowBound=0)
-        cum_d = pulp.LpVariable.dicts("cum_d", range(n), lowBound=0)
-        prob += cum_c[0] == sc[0]
-        prob += cum_d[0] == sd[0]
-        for t in range(1, n):
-            prob += cum_c[t] == cum_c[t - 1] + sc[t]
-            prob += cum_d[t] == cum_d[t - 1] + sd[t]
-        for t in range(n):
-            prob += cum_d[t] <= cum_c[t]
-            prob += cum_c[t] <= cum_d[t] + 1
-        # 每块最短时长=w (与总时段数联合, 每块恰好w)
-        eff_min_block = w
-    else:
-        eff_min_block = min_block_slots
-
-    # 最小连续时长约束(标准机组组合 min-up-time 形式)
-    for state_var in (is_c, is_d):
-        # t=0 起始的块同样要满足最短时长(否则开头会漏出超短块)
-        first_end = min(eff_min_block - 1, n - 1)
-        prob += pulp.lpSum(state_var[k] for k in range(0, first_end + 1)) >= \
-                (first_end + 1) * state_var[0]
-        for t in range(1, n):
-            start_event = state_var[t] - state_var[t - 1]
-            window_end = min(t + eff_min_block - 1, n - 1)
-            prob += pulp.lpSum(state_var[k] for k in range(t, window_end + 1)) >= \
-                    (window_end - t + 1) * start_event
-
-    solver = pulp.PULP_CBC_CMD(msg=0)
-    status = prob.solve(solver)
-
-    df_out = df.copy()
-    df_out["charge_mwh"] = [charge[t].value() for t in range(n)]
-    df_out["discharge_mwh"] = [discharge[t].value() for t in range(n)]
-    df_out["soc_mwh"] = [soc[t].value() for t in range(n)]
-    df_out["soc_pct"] = df_out["soc_mwh"] / cap * 100
-
-    def action(row):
-        if row["charge_mwh"] > 1e-3:
-            return f"充电 {row['charge_mwh']:.1f} MWh"
-        if row["discharge_mwh"] > 1e-3:
-            return f"放电 {row['discharge_mwh']:.1f} MWh"
-        return "待机"
-    df_out["action"] = df_out.apply(action, axis=1)
-
-    summary = {
-        "status": pulp.LpStatus[status],
-        "total_revenue": sum(df_out["discharge_mwh"] * bat.discharge_eff * df_out["sell_price"]),
-        "total_cost": sum(df_out["charge_mwh"] * df_out["buy_price"]),
-        "total_degradation": sum(df_out["discharge_mwh"] * bat.degradation_cost_per_mwh),
-        "total_charge_mwh": df_out["charge_mwh"].sum(),
-        "total_discharge_mwh": df_out["discharge_mwh"].sum(),
-        "cycles_used": df_out["discharge_mwh"].sum() / cap,
-        "end_soc_pct": float(df_out["soc_pct"].iloc[-1]),
-    }
-    summary["net_profit"] = summary["total_revenue"] - summary["total_cost"] - summary["total_degradation"]
-    return df_out, summary
 
 
 def solve_day_with_cycle_rule(day_df: pd.DataFrame, bat: BatteryConfig, risk: RiskConfig,
@@ -520,8 +378,6 @@ def generate_html_tags(windows_df: pd.DataFrame, out_html: str | None = None,
     生成充放电时段的标签HTML。返回HTML字符串;
     如果传了 out_html 路径, 同时把内容写入该文件。
     """
-    import json
-
     dates = sorted(windows_df["date"].unique()) if len(windows_df) else []
     data = []
     for d in dates:
@@ -659,8 +515,8 @@ def run_pipeline(xlsx_path: str, sheet_name=0, price_type: str | None = None,
     # 字符串/PathLike, 传BytesIO进去会直接抛TypeError而不是走下面的FileNotFoundError,
     # 导致网页版"开始测算"按钮每次点都崩溃——这里先判断类型, 只有"看起来像路径"时才做
     # exists() 检查, BytesIO这类文件对象直接放行交给 pandas 处理。
-    _looks_like_path = isinstance(xlsx_path, (str, bytes, _os.PathLike))
-    if _looks_like_path and not _os.path.exists(xlsx_path):
+    _looks_like_path = isinstance(xlsx_path, (str, bytes, os.PathLike))
+    if _looks_like_path and not os.path.exists(xlsx_path):
         raise FileNotFoundError(
             f"未找到电价文件: {xlsx_path}\n"
             f"请确认路径是否正确; 若是首次使用, 可先运行 scripts/generate_sample_data.py "
@@ -999,12 +855,50 @@ def fig_daily_price_curve(day_df: pd.DataFrame, windows_for_day: pd.DataFrame, d
 
 # ------------------------- 主流程 (命令行入口) -------------------------
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="储能电站峰谷分析与逐日 MILP 收益回测（自动归档 CSV / PNG / HTML）"
+    )
+    parser.add_argument("--xlsx", type=str, default=XLSX_PATH, help=f"多日宽表电价 Excel 路径 (默认 {XLSX_PATH})")
+    parser.add_argument("--target_date", type=str, default=TARGET_DATE, help="单日 96 时点分析图指定日期 (YYYY-MM-DD，不填自动选价差最大日)")
+    parser.add_argument("--out_dir", type=str, default=_OUT_DIR, help=f"输出目录 (默认 {_OUT_DIR})")
+    add_common_cli_args(
+        parser,
+        default_capacity=CAPACITY_MWH,
+        default_power=POWER_MW,
+        default_annual_cycles=ANNUAL_CYCLES,
+        default_degradation_cost=DEGRADATION_COST_PER_MWH,
+        default_round_trip_eff=ROUND_TRIP_EFF,
+        default_min_spread=MIN_SPREAD_4H,
+        default_second_cycle_min_spread=SECOND_CYCLE_MIN_SPREAD,
+        default_second_cycle_fallback=SECOND_CYCLE_FALLBACK,
+        default_cycle_cap=ANNUAL_CYCLE_CAP,
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    out_dir = args.out_dir
+    os.makedirs(out_dir, exist_ok=True)
+
     result = run_pipeline(
-        XLSX_PATH, sheet_name=SHEET_NAME, price_type=PRICE_TYPE,
-        capacity_mwh=CAPACITY_MWH, power_mw=POWER_MW, annual_cycles=ANNUAL_CYCLES,
-        degradation_cost_per_mwh=DEGRADATION_COST_PER_MWH, round_trip_eff=ROUND_TRIP_EFF,
-        annual_cycle_cap=ANNUAL_CYCLE_CAP,
+        args.xlsx,
+        sheet_name=parse_sheet_arg(args.sheet),
+        price_type=args.price_type,
+        capacity_mwh=args.capacity,
+        power_mw=args.power,
+        annual_cycles=args.annual_cycles,
+        soc_init=args.soc_init,
+        cycles_per_day=args.cycles_per_day,
+        date_start=args.date_start,
+        date_end=args.date_end,
+        degradation_cost_per_mwh=args.degradation_cost,
+        round_trip_eff=args.round_trip_eff,
+        annual_cycle_cap=args.cycle_cap,
+        min_spread_4h=args.min_spread,
+        second_cycle_min_spread=args.second_cycle_min_spread,
+        second_cycle_fallback=args.second_cycle_fallback,
     )
     daily = result["daily"]
     monthly = result["monthly"]
@@ -1018,35 +912,35 @@ def main():
     breakeven_spread = result["breakeven_spread"]
     df_long = result["df_long"]
 
-    tick_step = max(1, len(daily) // 25)  # 自动控制横轴标签数量, 避免天数多时挤成一团
+    tick_step = max(1, len(daily) // 25)
     n_active = int(daily["used_full_cycle"].sum())
     gap = target_min_days - n_active
 
     print("=" * 70)
     cpd = result["cycles_per_day"]
-    print(f"电站参数: {POWER_MW:.0f}MW / {CAPACITY_MWH:.0f}MWh "
-          f"({duration_h:.0f}小时系统, 每日{cpd}充{cpd}放, 每日充/放电总时长各{duration_h*cpd:.0f}小时)")
-    print(f"电池参数: 损耗成本 {DEGRADATION_COST_PER_MWH:.0f} 元/MWh放电, 往返效率 {ROUND_TRIP_EFF*100:.0f}%"
-          f" (经验默认值, 换电芯/换项目请改 DEGRADATION_COST_PER_MWH / ROUND_TRIP_EFF 常量或用CLI参数覆盖)")
+    print(f"电站参数: {args.power:.0f}MW / {args.capacity:.0f}MWh "
+          f"({duration_h:g}小时系统, 每日{cpd}充{cpd}放, 每日充/放电总时长各{duration_h*cpd:g}小时)")
+    print(f"电池参数: 损耗成本 {args.degradation_cost:g} 元/MWh放电, 往返效率 {args.round_trip_eff*100:.0f}%"
+          f" (可通过 --degradation_cost / --round_trip_eff 覆盖)")
     print(f"盈亏平衡价差参考值: 约 {breakeven_spread:.0f} 元/MWh (基于数据集平均买入价"
-          f"{result['avg_buy_price']:.0f}元/MWh折算, 往返效率{ROUND_TRIP_EFF*100:.0f}%+损耗成本; 实际启用判断仍以逐日精确MILP净收益为准)")
-    print(f"最低利用率目标: {ANNUAL_CYCLES}次/年(投资测算假设, 每日{cpd}次) -> 按本次数据跨度({len(daily)}天)折算约 {target_min_days} 天")
-    if ANNUAL_CYCLE_CAP:
-        print(f"年度循环硬上限: 已启用, {ANNUAL_CYCLE_CAP:.0f}次/年 -> 折算约 {result['cycle_cap_days']} 天"
+          f"{result['avg_buy_price']:.0f}元/MWh折算, 往返效率{args.round_trip_eff*100:.0f}%+损耗成本; 实际启用判断仍以逐日精确MILP净收益为准)")
+    print(f"最低利用率目标: {args.annual_cycles:g}次/年(投资测算假设, 每日{cpd}次) -> 按本次数据跨度({len(daily)}天)折算约 {target_min_days} 天")
+    if args.cycle_cap is not None:
+        print(f"年度循环硬上限: 已启用, {args.cycle_cap:g}次/年 -> 折算约 {result['cycle_cap_days']} 天"
               f" (超出上限的天即使自己盈利也会让位给收益更高的交易日, 详见idle_reason)")
     else:
-        print("年度循环硬上限: 未启用(只要过门槛+当日盈利就启用, 不设上限; 如需硬上限改 ANNUAL_CYCLE_CAP 常量)")
-    print(f"实际启用天数: {n_active} 天 (启用需同时满足: ①最优4h峰谷价差≥{MIN_SPREAD_4H:.0f}元/MWh ②完整充放净收益>0"
-          + ("③未超年度循环硬上限" if ANNUAL_CYCLE_CAP else "") + ")")
+        print("年度循环硬上限: 未启用(只要过门槛+当日盈利就启用, 不设上限; 如需硬上限可传 --cycle_cap)")
+    print(f"实际启用天数: {n_active} 天 (启用需同时满足: ①最优{duration_h:g}h峰谷价差≥{args.min_spread:g}元/MWh ②完整充放净收益>0"
+          + (" ③未超年度循环硬上限" if args.cycle_cap is not None else "") + ")")
     idle_days = daily[~daily["used_full_cycle"]]
     if len(idle_days):
         print(f"待机 {len(idle_days)} 天及原因:")
         for _, r in idle_days.iterrows():
-            print(f"  - {r['date']}: {r['idle_reason']} (当日4h价差{r['spread_4h']:.1f}元/MWh)")
+            print(f"  - {r['date']}: {r['idle_reason']} (当日窗口价差{r['spread_4h']:.1f}元/MWh)")
     if gap > 0:
-        print(f"[提示] 实际盈利天数比目标少 {gap} 天——按当前价差水平, 天生达不到"
-              f"{ANNUAL_CYCLES}次/年的最低利用率假设, 建议结合更长时间的历史数据复核, "
-              f"或跟财务模型的人对一下这个假设是否需要下调")
+        print(f"[提示] 实际盈利天数比目标少 {gap} 天——按当前价差水平，未达到"
+              f"{args.annual_cycles:g}次/年的最低利用率假设，建议结合更长时间的历史数据复核，"
+              f"并评估财务模型中的利用率假设是否需要下调")
     elif n_active > target_min_days:
         print(f"[提示] 实际盈利天数比目标多 {n_active - target_min_days} 天, 已超过最低利用率要求")
     print("=" * 70)
@@ -1060,17 +954,17 @@ def main():
               f"平均放电价 {active_rows['ai_discharge_avg_price'].mean():.1f} 元/MWh, "
               f"平均套利价差 {active_rows['ai_spread'].mean():.1f} 元/MWh")
     print(f"全期累计循环次数: {daily['cycles_used'].sum():.1f} 次")
-    print("(注: 每个启用日的充电总时长与放电总时长都严格等于额定时长(硬约束), 不会再出现"
-          "\"充3小时放4小时\"这种不对称结果; 未启用日SOC保持不变, 启用日之间SOC按时间顺序连续传递,"
-          "不再每天重置。)")
+    print("(注: 每个启用日的充电总时长与放电总时长都严格等于额定时长(硬约束), 未启用日SOC保持不变, "
+          "启用日之间SOC按时间顺序连续传递。)")
     if skipped_dates:
         print(f"\n[提示] 以下 {len(skipped_dates)} 天因源数据缺值被跳过 (未计入统计):")
         for d, n_missing, n_total in skipped_dates:
             print(f"  - {d}: 缺 {n_missing}/{n_total} 个时段")
 
-    out_daily = _out("station_200mw800mwh_daily.csv")
-    out_monthly = _out("station_200mw800mwh_monthly.csv")
-    out_windows = _out("station_200mw800mwh_windows.csv")
+    prefix = f"station_{args.power:.0f}mw{args.capacity:.0f}mwh"
+    out_daily = _out(f"{prefix}_daily.csv", out_dir)
+    out_monthly = _out(f"{prefix}_monthly.csv", out_dir)
+    out_windows = _out(f"{prefix}_windows.csv", out_dir)
     daily.to_csv(out_daily, index=False, encoding="utf-8-sig")
     monthly.to_csv(out_monthly, index=False, encoding="utf-8-sig")
     windows_df.to_csv(out_windows, index=False, encoding="utf-8-sig")
@@ -1078,56 +972,62 @@ def main():
     print(f"月度汇总已保存: {out_monthly}")
     print(f"充放电时间窗口已保存: {out_windows}")
 
-    out_html = _out("station_schedule_tags.html")
-    generate_html_tags(windows_df, out_html,
-                        title_text=f"{POWER_MW:.0f}MW/{CAPACITY_MWH:.0f}MWh 储能电站充放电时段")
+    out_html = _out("station_schedule_tags.html", out_dir)
+    generate_html_tags(
+        windows_df,
+        out_html,
+        title_text=f"{args.power:.0f}MW/{args.capacity:.0f}MWh 储能电站充放电时段",
+    )
     print(f"充放电时段标签页面已保存: {out_html} (双击用浏览器打开, 不需要网络)")
 
     print("\n【充放电时间窗口示例(前5天)】")
     sample_dates = list(daily["date"])[:5]
-    print(windows_df[windows_df["date"].isin(sample_dates)].to_string(index=False))
+    if len(windows_df):
+        print(windows_df[windows_df["date"].isin(sample_dates)].to_string(index=False))
+    else:
+        print("(无启用日充放电窗口)")
 
-    # ---- 挑选要看哪一天的96时点数据 (用于峰谷分析图 + 充放电时段价格曲线图, 同一天) ----
-    if TARGET_DATE and TARGET_DATE in set(daily["date"]):
-        target_date = TARGET_DATE
+    if args.target_date and args.target_date in set(daily["date"]):
+        target_date = args.target_date
     else:
         used_days = daily[daily["used_full_cycle"]]
         pool = used_days if len(used_days) else daily
         target_date = pool.loc[pool["spread_window_avg"].idxmax(), "date"]
 
     day_df_target = df_long[df_long["date"] == target_date].sort_values("time").reset_index(drop=True)
-    pv_stats_target = analyze_peak_valley(day_df_target, dt_hours)
-    windows_target = windows_df[windows_df["date"] == target_date]
+    pv_stats_target = analyze_peak_valley(day_df_target, dt_hours, window_h=duration_h)
+    windows_target = windows_df[windows_df["date"] == target_date] if len(windows_df) else pd.DataFrame()
 
     fig1 = fig_daily_peak_valley(day_df_target, pv_stats_target, target_date, dt_hours)
-    fig1.savefig(_out("station_peak_valley_price.png"), dpi=150)
+    fig1.savefig(_out("station_peak_valley_price.png", out_dir), dpi=150)
     plt.close(fig1)
-    print(f"\n单日峰谷分析图已保存 (自动选择: {target_date}): station_peak_valley_price.png")
-    print("  (在 TARGET_DATE 常量里填具体日期字符串, 可以指定看哪一天; 留 None 则自动选价差最大的一天)")
+    print(f"\n单日峰谷分析图已保存 (目标日期: {target_date}): station_peak_valley_price.png")
+    print("  (可通过 --target_date YYYY-MM-DD 指定日期; 不传则自动选价差最大的一天)")
 
-    fig2 = fig_daily_revenue(daily, tick_step, POWER_MW, CAPACITY_MWH, ANNUAL_CYCLES)
-    fig2.savefig(_out("station_daily_revenue.png"), dpi=150)
+    fig2 = fig_daily_revenue(daily, tick_step, args.power, args.capacity, args.annual_cycles)
+    fig2.savefig(_out("station_daily_revenue.png", out_dir), dpi=150)
     plt.close(fig2)
 
     fig3 = fig_peak_valley_duration(daily, tick_step)
-    fig3.savefig(_out("station_peak_valley_duration.png"), dpi=150)
+    fig3.savefig(_out("station_peak_valley_duration.png", out_dir), dpi=150)
     plt.close(fig3)
 
     fig4 = fig_schedule_heatmap(all_schedule_df, list(daily["date"]), time_cols_ordered)
-    fig4.savefig(_out("station_schedule_heatmap.png"), dpi=150)
+    fig4.savefig(_out("station_schedule_heatmap.png", out_dir), dpi=150)
     plt.close(fig4)
 
     fig5 = fig_daily_price_curve(day_df_target, windows_target, target_date, dt_hours)
-    fig5.savefig(_out("station_daily_price_curve.png"), dpi=150)
+    fig5.savefig(_out("station_daily_price_curve.png", out_dir), dpi=150)
     plt.close(fig5)
 
-    print(f"\n图表已保存 (输出目录: {_OUT_DIR}):")
+    print(f"\n图表已保存 (输出目录: {out_dir}):")
     print(" - station_peak_valley_price.png  (单日96时点峰谷分析)")
     print(" - station_daily_revenue.png")
     print(" - station_peak_valley_duration.png")
     print(" - station_schedule_heatmap.png")
     print(" - station_daily_price_curve.png  (单日96时点充放电时段)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
