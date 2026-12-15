@@ -270,11 +270,14 @@ def solve_schedule_fixed_duration(
 
     prob = pulp.LpProblem("battery_arbitrage_fixed", pulp.LpMaximize)
 
-    charge = pulp.LpVariable.dicts("charge", range(n), lowBound=0)
-    discharge = pulp.LpVariable.dicts("discharge", range(n), lowBound=0)
-    is_c = pulp.LpVariable.dicts("is_c", range(n), cat="Binary")
-    is_d = pulp.LpVariable.dicts("is_d", range(n), cat="Binary")
-    soc = pulp.LpVariable.dicts("soc", range(n), lowBound=0)
+    def _lp_vars(prefix: str, count: int, **kwargs):
+        return {t: pulp.LpVariable(f"{prefix}_{t}", **kwargs) for t in range(count)}
+
+    charge = _lp_vars("charge", n, lowBound=0)
+    discharge = _lp_vars("discharge", n, lowBound=0)
+    is_c = _lp_vars("is_c", n, cat="Binary")
+    is_d = _lp_vars("is_d", n, cat="Binary")
+    soc = _lp_vars("soc", n, lowBound=0)
 
     max_e = bat.max_power_mw * dt_hours
 
@@ -299,8 +302,8 @@ def solve_schedule_fixed_duration(
     prob += pulp.lpSum(is_d[t] for t in range(n)) == req_d_slots
 
     if strict_alternation:
-        sc = pulp.LpVariable.dicts("sc", range(n), cat="Binary")
-        sd = pulp.LpVariable.dicts("sd", range(n), cat="Binary")
+        sc = _lp_vars("sc", n, cat="Binary")
+        sd = _lp_vars("sd", n, cat="Binary")
         prob += sc[0] == is_c[0]
         prob += sd[0] == is_d[0]
         for t in range(1, n):
@@ -313,8 +316,8 @@ def solve_schedule_fixed_duration(
         prob += pulp.lpSum(sc[t] for t in range(n)) == n_charge_blocks
         prob += pulp.lpSum(sd[t] for t in range(n)) == n_discharge_blocks
 
-        cum_c = pulp.LpVariable.dicts("cum_c", range(n), lowBound=0)
-        cum_d = pulp.LpVariable.dicts("cum_d", range(n), lowBound=0)
+        cum_c = _lp_vars("cum_c", n, lowBound=0)
+        cum_d = _lp_vars("cum_d", n, lowBound=0)
         prob += cum_c[0] == sc[0]
         prob += cum_d[0] == sd[0]
         for t in range(1, n):

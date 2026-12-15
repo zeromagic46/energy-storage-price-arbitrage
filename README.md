@@ -6,23 +6,27 @@
 
 ## 界面预览
 
-> 以下截图均由仓库内置的示例数据 `data/sample_prices.xlsx` 直接跑出，克隆下来即可复现。
+> 以下截图均由仓库内置示例数据 `data/sample_prices.xlsx` 在最新版 **Precision Energy Desk** 界面下直接生成，启动后点击「一键加载内置示例数据」即可一键复现。
 
-### 网页版
+### 网页版（Streamlit · UI/UX Pro Max）
 
-**单日分析** —— 选定某天查看 96 时点电价曲线，绿色/红色色块是 MILP 求解出的实际充电/放电时段，右侧表格给出每段的时长、电量与均价：
+**欢迎引导与一键体验** —— 首次打开即可通过欢迎工作台快速了解三步分析流程，支持直接上传 96 时点电价 Excel 宽表，或点击主按钮一键加载内置 `sample_prices.xlsx` 体验全部功能：
+
+![欢迎引导页](docs/images/web-welcome.png)
+
+**单日与区间价差（单日分析）** —— 顶部实时展示电站规格、策略门槛与数据概览 KPI；选定任意交易日后，在 96 时点节点电价曲线上以翡翠绿 / 绯红半透明区段直观标注 MILP 求解出的最优充 / 放电窗口，侧栏内置 `4h (200/800)` 与 `2h (200/400)` 快捷预设及可折叠经济性参数面板：
 
 ![单日分析](docs/images/web-single-day.png)
 
-**区间峰谷均价** —— 每日最高/最低均价趋势，支持「最优 Nh 窗口均价」与「85/15 分位峰谷段均价」两种口径切换：
+**单日与区间价差（区间峰谷走势）** —— 统计所选区间内的平均峰价、平均谷价与平均峰谷价差，支持「最优 Nh 窗口均价」与「85/15 分位峰谷段均价」双口径一键切换，展开下方折叠区还可查看每日价差分布、峰谷持续时长并导出明细 CSV：
 
 ![区间峰谷均价](docs/images/web-range-spread.png)
 
-**环比 / 同比对比** —— 当日曲线叠加环比日（前一日）与同比日（上月同日），并对比各自价差：
+**环比 / 同比对比** —— 支持单日 96 时点曲线叠加环比日（前一日）与同比日（上月同日）对比，以及长区间充放电均价叠加环比期 / 同比期曲线与变化率汇总表：
 
 ![环比同比对比](docs/images/web-compare.png)
 
-**收益测算** —— 逐日 MILP 求解后给出累计/日均净收益、启用天数与利用率目标对比、盈亏平衡价差、电量加权的实际套利价差，结果可导出 CSV：
+**充放电策略 · 收益测算** —— 逐日 MILP 连续 SOC 回测完成后，呈现 5 列对齐核心 KPI（累计净收益、日均净收益、策略启用天数、折算利用率目标差额、盈亏平衡价差）、利用率达标状态、电量加权充放电均价、双栏单日 / 累计净收益图表、全中文月度汇总表、单日调度钻取与三类 CSV 一键导出：
 
 ![收益测算](docs/images/web-backtest.png)
 
@@ -42,18 +46,18 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `.streamlit/config.toml` | Streamlit 主题与浏览器配置（根目录生效） |
+| `.streamlit/config.toml` | Streamlit 主题与浏览器配置（Precision Energy Desk 配色，根目录生效） |
 | `scripts/` | 程序脚本 |
 | `scripts/arbitrage_core.py` | 公共核心模块（电池/风控配置、数据加载、严格 MILP 求解器、统一 CLI 参数定义） |
 | `scripts/station_analysis.py` | 峰谷分析 + 命令行批量回测（支持完整 CLI 参数，结果自动存到 `output/`） |
 | `scripts/battery_arbitrage.py` | 单日演示 / 多日宽表回测命令行入口（与 `station_analysis.py` 参数一致） |
-| `scripts/price_trading_app.py` | 交互式网页版（推荐） |
+| `scripts/price_trading_app.py` | 交互式网页版（UI/UX Pro Max 工作台，支持一键加载示例数据，推荐） |
 | `scripts/generate_sample_data.py` | 生成示例电价 Excel（写到 `data/sample_prices.xlsx`） |
 | `data/` | 电价 Excel 数据（已含示例 `sample_prices.xlsx`） |
 | `output/` | 命令行回测结果输出目录（CSV / PNG / HTML 自动归档到这里） |
-| `docs/` | 图文版使用说明（.docx，含界面逐页操作说明）+ README 用截图 |
+| `docs/` | 图文版使用说明（.docx，含界面逐页操作说明）+ README 最新界面截图 |
 | `python-installer/` | Python 安装程序下载说明 |
-| `requirements.txt` | 依赖清单 |
+| `requirements.txt` | 依赖清单（兼容版本下限，已锁定 `pulp<4.0.0` 确保 MILP 求解器兼容） |
 | `*.bat` | Windows 一键脚本（见下） |
 | `packages/` | **不在仓库内**，离线依赖包需另行获取，见下方「离线安装」 |
 
@@ -65,7 +69,7 @@
 2. 安装依赖：
    - 能上网：双击 `1-Install-Online.bat`
    - 内网 / 断网：双击 `2-Install-Offline.bat`（依赖 `packages/` 目录，见下方离线安装说明）
-3. 启动网页版：双击 `3-Start-App.bat`，浏览器自动打开（默认 `http://localhost:8501`）。
+3. 启动网页版：双击 `3-Start-App.bat`，浏览器自动打开（默认 `http://localhost:8501`），进入后可直接点击「一键加载内置示例数据」体验，或在左侧上传自己的电价 Excel。
 4. 命令行批量回测：双击 `4-Run-Backtest.bat`，默认直接跑通内置示例数据，结果存到 `output/`。
 5. 卸载：双击 `9-Uninstall.bat`，分两步确认（先问要不要卸载依赖包，再问要不要删除整个文件夹）。
 

@@ -42,6 +42,13 @@ jobs:
           test -f /tmp/ci_out_station/station_200mw800mwh_daily.csv
           test -f /tmp/ci_out_arb/result_daily_summary.csv
           test -f /tmp/ci_out_demo/result.csv
+          python - <<'EOF'
+          import pandas as pd
+          df = pd.read_csv("/tmp/ci_out_station/station_200mw800mwh_daily.csv")
+          assert int(df["used_full_cycle"].sum()) > 0, "Expected at least 1 active day in sample backtest"
+          assert float(df["net_profit"].sum()) > 0, "Expected positive total net profit in sample backtest"
+          print(f"Smoke backtest verified: {int(df['used_full_cycle'].sum())}/{len(df)} active days, profit={df['net_profit'].sum():,.0f}")
+          EOF
 
       - name: Verify root Streamlit config exists
         run: test -f .streamlit/config.toml && test ! -f scripts/.streamlit/config.toml

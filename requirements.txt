@@ -2,6 +2,6 @@ streamlit>=1.44.0
 plotly>=5.20.0
 pandas>=2.1.0
 numpy>=1.26.0
-pulp>=2.8.0
+pulp>=2.8.0,<4.0.0
 openpyxl>=3.1.0
 matplotlib>=3.8.0

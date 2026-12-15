@@ -184,9 +184,14 @@ div[data-testid="stMetricLabel"] p {
 }
 div[data-testid="stMetricValue"] {
     font-variant-numeric: tabular-nums;
+    font-size: 1.48rem !important;
+    line-height: 1.25;
     font-weight: 700;
     color: var(--ink);
     letter-spacing: -0.015em;
+}
+div[data-testid="stMetricValue"] > div {
+    font-size: 1.48rem !important;
 }
 div[data-testid="stMetricDelta"] {
     font-variant-numeric: tabular-nums;
@@ -700,11 +705,11 @@ if "cfg_capacity_mwh" not in st.session_state:
     st.session_state["cfg_capacity_mwh"] = 800.0
 
 pcol1, pcol2 = st.sidebar.columns(2)
-if pcol1.button("4h 常规 (200/800)", use_container_width=True, help="200 MW / 800 MWh · 4 小时"):
+if pcol1.button("4h (200/800)", use_container_width=True, help="200 MW / 800 MWh · 4 小时常规一充一放"):
     st.session_state["cfg_power_mw"] = 200.0
     st.session_state["cfg_capacity_mwh"] = 800.0
     st.rerun()
-if pcol2.button("2h 两充 (200/400)", use_container_width=True, help="200 MW / 400 MWh · 2 小时"):
+if pcol2.button("2h (200/400)", use_container_width=True, help="200 MW / 400 MWh · 2 小时两充两放"):
     st.session_state["cfg_power_mw"] = 200.0
     st.session_state["cfg_capacity_mwh"] = 400.0
     st.rerun()
@@ -817,10 +822,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+_d0, _d1 = dates_sorted[0], dates_sorted[-1]
+_span_str = f"{_d0} ~ {_d1[5:]}" if _d0[:4] == _d1[:4] else f"{_d0} ~ {_d1}"
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("有效数据天数", f"{len(dates_sorted)} 天", border=True)
-c2.metric("时点颗粒度", f"{dt_hours * 60:.0f} 分钟 · {n_slots} 点/天", border=True)
-c3.metric("日期跨度", f"{dates_sorted[0]} ~ {dates_sorted[-1]}", border=True)
+c2.metric("时点颗粒度", f"{dt_hours * 60:.0f}分 · {n_slots}点/天", border=True)
+c3.metric("日期跨度", _span_str, border=True)
 c4.metric("分析价格类型", price_type or "全部", border=True)
 
 tab1, tab2, tab3 = st.tabs(
@@ -1366,30 +1373,42 @@ with tab3:
         n_active = int(daily["used_full_cycle"].sum())
         total_profit = float(daily["net_profit"].sum())
 
-        with st.container(horizontal=True):
-            st.metric(
-                "累计净收益",
-                fmt_money(total_profit),
-                border=True,
-                chart_data=daily["net_profit"].tolist(),
-                chart_type="line",
-            )
-            st.metric("日均净收益", fmt_money(float(daily["net_profit"].mean())), border=True)
-            st.metric(
-                "策略启用天数",
-                f"{n_active} / {len(daily)} 天",
-                delta=f"启用率 {n_active / max(1, len(daily)) * 100:.1f}%",
-                delta_color="off",
-                border=True,
-            )
-            st.metric(
-                "最低利用率目标 (折算)",
-                f"{res['target_min_days']} 天",
-                delta=f"{n_active - res['target_min_days']:+d} 天",
-                delta_color="normal",
-                border=True,
-            )
-            st.metric("盈亏平衡价差参考", f"{res['breakeven_spread']:.0f} 元/MWh", border=True)
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric(
+            "累计净收益",
+            fmt_money(total_profit),
+            delta=f"共 {len(daily)} 个交易日",
+            delta_color="off",
+            border=True,
+        )
+        k2.metric(
+            "日均净收益",
+            fmt_money(float(daily["net_profit"].mean())),
+            delta=f"单日最高 {fmt_money(float(daily['net_profit'].max()))}",
+            delta_color="off",
+            border=True,
+        )
+        k3.metric(
+            "策略启用天数",
+            f"{n_active} / {len(daily)} 天",
+            delta=f"启用率 {n_active / max(1, len(daily)) * 100:.1f}%",
+            delta_color="off",
+            border=True,
+        )
+        k4.metric(
+            "利用率目标 (折算)",
+            f"{res['target_min_days']} 天",
+            delta=f"{n_active - res['target_min_days']:+d} 天",
+            delta_color="normal",
+            border=True,
+        )
+        k5.metric(
+            "盈亏平衡价差",
+            f"{res['breakeven_spread']:.0f} 元/MWh",
+            delta=f"门槛 {min_spread:.0f} 元/MWh",
+            delta_color="off",
+            border=True,
+        )
 
         gap_days = n_active - res["target_min_days"]
         if gap_days >= 0:
@@ -1500,6 +1519,13 @@ with tab3:
             "active_days": "启用天数",
             "total_net_profit": "净收益合计 (元)",
             "avg_net_profit": "日均净收益 (元)",
+            "avg_ai_charge_price": "平均充电价 (元/MWh)",
+            "avg_ai_discharge_price": "平均放电价 (元/MWh)",
+            "avg_ai_spread": "执行套利价差 (元/MWh)",
+            "avg_spread_window": "峰谷窗价差 (元/MWh)",
+            "avg_peak_duration_h": "峰段时长 (h)",
+            "avg_valley_duration_h": "谷段时长 (h)",
+            "total_cycles": "累计循环 (次)",
         }
         _m = _m.rename(columns=_mcols)
         for c in _m.columns:
